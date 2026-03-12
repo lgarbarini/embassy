@@ -431,18 +431,12 @@ impl<'d, M: Mode> I2c<'d, M> {
             .ctpr()
             .write(|w| w.set_tpr(config.calculate_timer_period()));
 
-        // Set Tx Fifo threshold, follow TI example
-        self.info
-            .regs
-            .controller(0)
-            .cfifoctl()
-            .write(|w| w.set_txtrig(vals::CfifoctlTxtrig::EMPTY));
-        // Set Rx Fifo threshold, follow TI example
-        self.info
-            .regs
-            .controller(0)
-            .cfifoctl()
-            .write(|w| w.set_rxtrig(vals::CfifoctlRxtrig::LEVEL_1));
+        // Set Tx and Rx FIFO thresholds in a single write so that the
+        // second write does not clobber the first.
+        self.info.regs.controller(0).cfifoctl().write(|w| {
+            w.set_txtrig(vals::CfifoctlTxtrig::EMPTY);
+            w.set_rxtrig(vals::CfifoctlRxtrig::LEVEL_1);
+        });
         // Enable controller clock stretching, follow TI example
 
         self.info.regs.controller(0).ccr().modify(|w| {
@@ -454,13 +448,33 @@ impl<'d, M: Mode> I2c<'d, M> {
     }
 
     fn master_stop(&mut self) {
-        // not the first transaction, delay 1000 cycles
         cortex_m::asm::delay(1000);
 
-        // Stop transaction
+        // Issue STOP with BURSTRUN still active so the controller executes it.
+        // Per TRM Table 24-10 this is only valid after a successful transaction.
         self.info.regs.controller(0).cctr().modify(|w| {
             w.set_cblen(0);
             w.set_stop(true);
+            w.set_start(false);
+        });
+
+        // Wait for the bus to become free, then clear BURSTRUN.
+        while self.info.regs.controller(0).csr().read().busbsy() {}
+
+        self.info.regs.controller(0).cctr().modify(|w| {
+            w.set_burstrun(false);
+        });
+    }
+
+    /// Recover after a NACK or arbitration-loss error.  Per TRM the hardware
+    /// auto-generates a STOP on NACK, so issuing another STOP would be invalid
+    /// and can corrupt the controller state.  We just wait for the bus to go
+    /// idle and then clear BURSTRUN / START / STOP.
+    fn master_error_recover(&mut self) {
+        while self.info.regs.controller(0).csr().read().busbsy() {}
+        self.info.regs.controller(0).cctr().modify(|w| {
+            w.set_burstrun(false);
+            w.set_stop(false);
             w.set_start(false);
         });
     }
@@ -542,13 +556,19 @@ impl<'d, M: Mode> I2c<'d, M> {
 }
 
 impl<'d> I2c<'d, Blocking> {
+    /// Wait for the controller to assert BUSY (transaction started on bus),
+    /// then wait for BUSY to clear (transaction completed).  This avoids a
+    /// race where the poll of `busy()` returns false before the hardware has
+    /// started the transaction.
+    fn wait_busy_done(&self) {
+        let regs = self.info.regs.controller(0);
+        while !regs.csr().read().busy() {}
+        while regs.csr().read().busy() {}
+    }
+
     fn master_blocking_continue(&mut self, length: usize, send_ack_nack: bool, send_stop: bool) -> Result<(), Error> {
-        // Perform transaction
         self.master_continue(length, send_ack_nack, send_stop)?;
-
-        // Poll until the Controller process all bytes or NACK
-        while self.info.regs.controller(0).csr().read().busy() {}
-
+        self.wait_busy_done();
         Ok(())
     }
 
@@ -560,28 +580,21 @@ impl<'d> I2c<'d, Blocking> {
         send_ack_nack: bool,
         send_stop: bool,
     ) -> Result<(), Error> {
-        // unless restart, Wait for the controller to be idle,
         if !restart {
             while !self.info.regs.controller(0).csr().read().idle() {}
         }
 
         self.master_read(address, length, restart, send_ack_nack, send_stop)?;
-
-        // Poll until the Controller process all bytes or NACK
-        while self.info.regs.controller(0).csr().read().busy() {}
+        self.wait_busy_done();
 
         Ok(())
     }
 
     fn master_blocking_write(&mut self, address: u8, length: usize, send_stop: bool) -> Result<(), Error> {
-        // Wait for the controller to be idle
         while !self.info.regs.controller(0).csr().read().idle() {}
 
-        // Perform writing
         self.master_write(address, length, send_stop)?;
-
-        // Poll until the Controller writes all bytes or NACK
-        while self.info.regs.controller(0).csr().read().busy() {}
+        self.wait_busy_done();
 
         Ok(())
     }
@@ -623,7 +636,7 @@ impl<'d> I2c<'d, Blocking> {
 
             // check errors
             if let Err(err) = self.check_error() {
-                self.master_stop();
+                self.master_error_recover();
                 return Err(err);
             }
 
@@ -661,7 +674,7 @@ impl<'d> I2c<'d, Blocking> {
 
             // check errors
             if let Err(err) = self.check_error() {
-                self.master_stop();
+                self.master_error_recover();
                 return Err(err);
             }
         }
@@ -748,7 +761,7 @@ impl<'d> I2c<'d, Async> {
             .await;
 
             if res.is_err() {
-                self.master_stop();
+                self.master_error_recover();
                 return res;
             }
         }
@@ -809,7 +822,7 @@ impl<'d> I2c<'d, Async> {
             .await;
 
             if res.is_err() {
-                self.master_stop();
+                self.master_error_recover();
                 return res;
             }
 
